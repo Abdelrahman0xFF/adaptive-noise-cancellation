@@ -10,12 +10,42 @@ Conventions:
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
+import soundfile as sf
+from scipy.signal import resample_poly
 
 
 def load_audio(path: str, target_fs: int = 16000) -> tuple[np.ndarray, int]:
     """Load a .wav file as mono float64, resample to target_fs, and normalize to [-1, 1]."""
-    raise NotImplementedError("load_audio is not implemented yet.")
+    if target_fs <= 0:
+        raise ValueError(f"target_fs must be positive, got {target_fs}.")
+
+    data, orig_fs = sf.read(path, dtype="float64", always_2d=False)
+    audio = np.asarray(data, dtype=np.float64)
+
+    # Convert stereo / multi-channel audio (N, C) to mono (N,)
+    if audio.ndim > 1:
+        audio = np.mean(audio, axis=1)
+    audio = np.ascontiguousarray(audio.ravel(), dtype=np.float64)
+
+    # Polyphase resampling if source sample rate differs from target_fs
+    orig_fs_int = int(orig_fs)
+    target_fs_int = int(target_fs)
+    if orig_fs_int != target_fs_int and audio.size > 0:
+        gcd = math.gcd(target_fs_int, orig_fs_int)
+        up = target_fs_int // gcd
+        down = orig_fs_int // gcd
+        audio = np.asarray(resample_poly(audio, up, down), dtype=np.float64)
+
+    # Peak-normalize to [-1.0, 1.0] (safely handling silent signals)
+    if audio.size > 0:
+        peak = float(np.max(np.abs(audio)))
+        if peak > 0.0:
+            audio = audio / peak
+
+    return audio, target_fs_int
 
 
 def convolve_scratch(x: np.ndarray, h: np.ndarray) -> np.ndarray:
