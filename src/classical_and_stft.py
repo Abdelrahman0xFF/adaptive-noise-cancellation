@@ -23,6 +23,8 @@ from __future__ import annotations
 import numpy as np
 from scipy import signal
 
+from .audio_pipeline import convolve_scratch
+
 __all__ = [
     "compute_stft",
     "window_leakage_demo",
@@ -30,6 +32,9 @@ __all__ = [
     "design_bandpass_sos",
     "analyze_filter",
     "apply_classical_filter",
+    "design_fir_hamming_bandpass",
+    "apply_fir_hamming",
+    "analyze_fir_filter",
 ]
 
 _DB_EPS: float = 1e-12
@@ -604,3 +609,39 @@ def apply_classical_filter(
             f"Filtered output shape {filtered_arr.shape} does not match input shape {x_arr.shape}."
         )
     return filtered_arr
+
+
+def design_fir_hamming_bandpass(
+    order: int = 100,
+    lowcut: float = 300.0,
+    highcut: float = 3400.0,
+    fs: int = 16000,
+) -> tuple[np.ndarray, int]:
+    """Design a Type-I linear-phase FIR Hamming bandpass filter and return (taps, group_delay)."""
+    taps = signal.firwin(
+        numtaps=int(order) + 1,
+        cutoff=[float(lowcut), float(highcut)],
+        pass_zero=False,
+        window="hamming",
+        fs=int(fs),
+    ).astype(np.float64)
+    return taps, int(order) // 2
+
+
+def apply_fir_hamming(x: np.ndarray, fir_taps: np.ndarray) -> np.ndarray:
+    """Apply FIR Hamming filter causally using from-scratch convolution."""
+    return convolve_scratch(x, fir_taps)
+
+
+def analyze_fir_filter(fir_taps: np.ndarray, fs: int = 16000) -> dict:
+    """Analyze FIR Hamming frequency response and linear-phase group delay."""
+    taps = np.asarray(fir_taps, dtype=np.float64)
+    freqs, h = signal.freqz(taps, worN=2048, fs=fs)
+    mag_db = 20.0 * np.log10(np.maximum(np.abs(h), 1e-12))
+    phase_deg = np.rad2deg(np.unwrap(np.angle(h)))
+    return {
+        "freqs": freqs,
+        "mag_db": mag_db,
+        "phase_deg": phase_deg,
+        "group_delay_samples": (len(taps) - 1) // 2,
+    }
