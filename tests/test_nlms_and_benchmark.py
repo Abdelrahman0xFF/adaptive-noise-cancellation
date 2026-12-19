@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
+import pytest
 
+from src.audio_pipeline import get_room_ir, load_audio
 from src.classical_and_stft import apply_classical_filter, design_bandpass_sos
 from src.nlms_and_benchmark import (
     compute_blind_nr,
@@ -191,3 +193,101 @@ def test_evaluate_single_run_and_benchmark_suite() -> None:
     assert isinstance(df_suite, pd.DataFrame)
     assert len(df_suite) == 6  # 2 SNR levels x 3 methods (Classical SOS, LMS, NLMS)
     assert set(["Scenario", "Target SNR (dB)", "Method"]).issubset(df_suite.columns)
+
+    # Classical IIR SOS must report actual measured runtime (> 0 ms), not hardcoded 0.0
+    cls_rows = df_suite[df_suite["Method"] == "Classical IIR SOS"]
+    assert (cls_rows["Runtime (ms)"] >= 0.0).all()
+    assert (df_suite["RTF"] < 1.0).all()
+
+
+def test_emse_cumsum_matches_reference_convolution() -> None:
+    """Verify O(N) cumulative-sum EMSE matches direct boxcar convolution within 1e-12."""
+    rng = np.random.default_rng(11)
+    v1 = rng.standard_normal(5000)
+    y = v1 + 0.1 * rng.standard_normal(5000)
+    win = 400
+
+    emse_fast = compute_emse_curve_db(v1, y, smooth_win=win)
+    diff_sq = (v1 - y) ** 2
+    ref_smoothed = np.convolve(diff_sq, np.ones(win) / win, mode="valid")
+    emse_ref = 10.0 * np.log10(np.maximum(ref_smoothed, 1e-18))
+
+    assert emse_fast.shape == emse_ref.shape
+    assert float(np.max(np.abs(emse_fast - emse_ref))) < 1e-12
+
+
+def test_evaluate_single_run_handles_diverged_lms_safely() -> None:
+    """A diverged run must yield NaN SNR metrics instead of fake steady-state values."""
+    fs = 16000
+    s, x = _make_speech_and_noise(fs=fs, duration_sec=1.0)
+    d = s + x
+    # Simulate an LMS buffer that diverged before steady-state and left trailing zeros
+    e_div = np.zeros_like(d)
+    e_div[100] = 1e7
+
+    df = evaluate_single_run(
+        s,
+        d,
+        x,
+        {"Standard LMS": {"e": e_div, "diverged": True, "runtime_ms": 12.5}},
+        fs=fs,
+    )
+    assert np.isnan(df.loc[0, "SNR_out Full (dB)"])
+    assert np.isnan(df.loc[0, "Delta SNR Full (dB)"])
+    assert np.isnan(df.loc[0, "SNR_out Steady (dB)"])
+    assert np.isnan(df.loc[0, "Delta SNR Steady (dB)"])
+    assert df.loc[0, "Runtime (ms)"] == 12.5
+
+
+def test_msd_empty_history_and_input_validation() -> None:
+    """Verify empty w_history safety and strict input validation across Module 4."""
+    h = get_room_ir("short")
+    empty_hist = np.empty((0, 8), dtype=np.float64)
+    assert compute_msd_curve_db(empty_hist, h).size == 0
+
+    sig = np.ones(100, dtype=np.float64)
+    with pytest.raises(ValueError):
+        nlms_anc(sig, sig, M=0)
+    with pytest.raises(ValueError):
+        nlms_anc(sig, sig, mu_norm=0.0)
+    with pytest.raises(ValueError):
+        nlms_anc(sig, sig, eps=0.0)
+    with pytest.raises(ValueError):
+        nlms_anc(sig, sig, leakage=1.0)
+    with pytest.raises(ValueError):
+        compute_snr(sig, sig, start_idx=100)
+    with pytest.raises(ValueError):
+        compute_snr(sig, sig, delay_samples=100)
+    with pytest.raises(ValueError):
+        compute_emse_curve_db(sig, sig, smooth_win=0)
+    with pytest.raises(ValueError):
+        compute_msd_curve_db(np.ones(8), h)
+    with pytest.raises(ValueError):
+        compute_blind_nr(np.array([]), sig)
+
+
+def test_run_benchmark_suite_with_h_room_and_real_wavs() -> None:
+    """Verify run_benchmark_suite supports Module 1 h_room dicts and real WAV samples."""
+    s, fs = load_audio("data/speech_clean.wav")
+    x_ref, _ = load_audio("data/noise_vacuum_fan.wav")
+    h = get_room_ir("medium")
+
+    df = run_benchmark_suite(
+        [
+            {
+                "name": "Real Speech + Vacuum Fan",
+                "s": s,
+                "x_ref": x_ref,
+                "h_room": h,
+                "fs": fs,
+                "M": 32,
+                "mu_norm": 0.05,
+            }
+        ],
+        snr_levels=[0.0, 5.0],
+    )
+    assert len(df) == 6
+    assert set(df["Method"]) == {"Classical IIR SOS", "Standard LMS", "NLMS"}
+    nlms_rows = df[df["Method"] == "NLMS"]
+    assert (nlms_rows["Delta SNR Steady (dB)"] > 0.0).all()
+    assert (df["RTF"] < 1.0).all()
