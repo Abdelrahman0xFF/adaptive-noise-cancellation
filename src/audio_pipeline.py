@@ -96,7 +96,21 @@ def apply_power_surge(
     gain: float = 6.0,
 ) -> np.ndarray:
     """Multiply signal x by gain over the interval [t_start, t_end] seconds."""
-    raise NotImplementedError("apply_power_surge is not implemented yet.")
+    if fs <= 0:
+        raise ValueError(f"fs must be positive, got {fs}.")
+    if t_end < t_start:
+        raise ValueError(f"t_end ({t_end}) must be >= t_start ({t_start}).")
+
+    y = np.array(x, dtype=np.float64, copy=True).ravel()
+    n_samples = y.shape[0]
+
+    i_start = max(0, min(n_samples, int(round(t_start * fs))))
+    i_end = max(0, min(n_samples, int(round(t_end * fs))))
+
+    if i_end > i_start:
+        y[i_start:i_end] *= float(gain)
+
+    return y
 
 
 def build_anc_scenario(
