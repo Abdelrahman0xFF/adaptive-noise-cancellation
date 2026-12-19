@@ -16,6 +16,12 @@ import numpy as np
 import soundfile as sf
 from scipy.signal import resample_poly
 
+ROOM_IR_PRESETS: dict[str, tuple[float, ...]] = {
+    "short": (0.0, 0.8, -0.3, 0.1),
+    "medium": (0.0, 0.0, 0.75, -0.35, 0.20, -0.10, 0.05),
+    "echo": (0.0, 0.0, 0.7, 0.0, -0.4, 0.0, 0.25, -0.12, 0.06),
+}
+
 
 def load_audio(path: str, target_fs: int = 16000) -> tuple[np.ndarray, int]:
     """Load a .wav file as mono float64, resample to target_fs, and normalize to [-1, 1]."""
@@ -71,7 +77,15 @@ def convolve_scratch(x: np.ndarray, h: np.ndarray) -> np.ndarray:
 
 def get_room_ir(preset: str = "medium") -> np.ndarray:
     """Return a room acoustic impulse response preset ('short', 'medium', or 'echo')."""
-    raise NotImplementedError("get_room_ir is not implemented yet.")
+    if not isinstance(preset, str):
+        raise ValueError(f"preset must be a string, got {type(preset).__name__}.")
+
+    key = preset.strip().lower()
+    if key not in ROOM_IR_PRESETS:
+        valid = ", ".join(sorted(ROOM_IR_PRESETS))
+        raise ValueError(f"Unknown room IR preset {preset!r}. Expected one of: {valid}.")
+
+    return np.array(ROOM_IR_PRESETS[key], dtype=np.float64)
 
 
 def apply_power_surge(
