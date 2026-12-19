@@ -14,8 +14,6 @@ import time
 
 import numpy as np
 
-from .audio_pipeline import convolve_scratch
-
 
 def _validate_signal_1d(arr: np.ndarray, name: str) -> np.ndarray:
     """Convert input to a finite, non-empty 1D float64 NumPy array."""
@@ -291,95 +289,6 @@ def sweep_lms_order(
         "M_values": M_list,
         "mu_ratio": ratio,
         "results": results,
-    }
-
-
-def wiener_hopf_oracle(d: np.ndarray, x: np.ndarray, M: int = 32) -> dict:
-    """Estimate sample R and p and solve the Wiener-Hopf equation R * w_opt = p."""
-    d_arr = _validate_signal_1d(d, "d")
-    x_arr = _validate_signal_1d(x, "x")
-    m_int = _validate_positive_int(M, "M")
-    n_samples = min(len(d_arr), len(x_arr))
-    d_arr = d_arr[:n_samples]
-    x_arr = x_arr[:n_samples]
-
-    r_mat = np.zeros((m_int, m_int), dtype=np.float64)
-    p_vec = np.zeros(m_int, dtype=np.float64)
-    x_buf = np.zeros(m_int, dtype=np.float64)
-
-    for n in range(n_samples):
-        x_buf[1:] = x_buf[:-1]
-        x_buf[0] = x_arr[n]
-        r_mat += np.outer(x_buf, x_buf)
-        p_vec += d_arr[n] * x_buf
-
-    inv_n = 1.0 / float(n_samples)
-    r_mat *= inv_n
-    p_vec *= inv_n
-
-    try:
-        w_opt = np.linalg.solve(r_mat, p_vec)
-    except np.linalg.LinAlgError:
-        w_opt = np.linalg.solve(r_mat + 1e-10 * np.eye(m_int, dtype=np.float64), p_vec)
-
-    eigvals = np.linalg.eigvalsh(r_mat)
-    lambda_min = float(max(eigvals[0], 1e-15))
-    lambda_max = float(max(eigvals[-1], 1e-15))
-    eigenvalue_spread = lambda_max / lambda_min
-    mu_max_sd = 2.0 / lambda_max
-    sigma_d2 = float(np.mean(d_arr ** 2))
-    j_min = float(sigma_d2 - np.dot(p_vec, w_opt))
-
-    y = convolve_scratch(x_arr, w_opt)
-    e = d_arr - y
-
-    return {
-        "w_opt": w_opt,
-        "R": r_mat,
-        "p": p_vec,
-        "lambda_min": lambda_min,
-        "lambda_max": lambda_max,
-        "eigenvalue_spread": eigenvalue_spread,
-        "mu_max_sd": mu_max_sd,
-        "j_min": j_min,
-        "sigma_d2": sigma_d2,
-        "y": y,
-        "e": e,
-    }
-
-
-def steepest_descent(
-    R: np.ndarray,
-    p: np.ndarray,
-    mu: float,
-    n_iters: int = 200,
-    sigma_d2: float | None = None,
-) -> dict:
-    """Method of Steepest Descent: w[k+1] = w[k] + mu * (p - R * w[k])."""
-    r_mat = np.asarray(R, dtype=np.float64)
-    p_vec = np.asarray(p, dtype=np.float64)
-    m_taps = len(p_vec)
-
-    if sigma_d2 is None:
-        w_opt = np.linalg.solve(r_mat + 1e-10 * np.eye(m_taps, dtype=np.float64), p_vec)
-        base_d2 = float(np.dot(p_vec, w_opt))
-    else:
-        base_d2 = float(sigma_d2)
-
-    w = np.zeros(m_taps, dtype=np.float64)
-    w_history = np.zeros((n_iters + 1, m_taps), dtype=np.float64)
-    j_curve = np.zeros(n_iters + 1, dtype=np.float64)
-
-    for k in range(n_iters + 1):
-        w_history[k] = w
-        j_curve[k] = base_d2 - 2.0 * float(np.dot(p_vec, w)) + float(w @ r_mat @ w)
-        if k < n_iters:
-            w = w + float(mu) * (p_vec - r_mat @ w)
-
-    return {
-        "w_history": w_history,
-        "j_curve": j_curve,
-        "w_final": w.copy(),
     }
 
 
