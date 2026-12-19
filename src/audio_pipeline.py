@@ -125,4 +125,41 @@ def build_anc_scenario(
     Returns:
         dict with keys: {"d", "x", "v1", "s", "h_room", "alpha"}.
     """
-    raise NotImplementedError("build_anc_scenario is not implemented yet.")
+    s_arr = np.asarray(s, dtype=np.float64).ravel()
+    x_arr = np.asarray(x_ref, dtype=np.float64).ravel()
+    h_arr = np.array(h_room, dtype=np.float64, copy=True).ravel()
+
+    # Align speech and reference noise to their common minimum length
+    min_len = min(s_arr.shape[0], x_arr.shape[0])
+    s_aligned = np.ascontiguousarray(s_arr[:min_len], dtype=np.float64)
+    x_ref_aligned = np.ascontiguousarray(x_arr[:min_len], dtype=np.float64)
+
+    # Simulate room acoustic path before SNR scaling
+    v1_raw = convolve_scratch(x_ref_aligned, h_arr)
+
+    s_power = float(np.sum(s_aligned * s_aligned))
+    v1_power = float(np.sum(v1_raw * v1_raw))
+
+    if v1_power == 0.0:
+        alpha = 0.0
+    elif s_power == 0.0:
+        alpha = 1.0
+    else:
+        snr_linear = 10.0 ** (float(target_snr_db) / 10.0)
+        alpha = math.sqrt(s_power / (v1_power * snr_linear))
+
+    # Scale noise source by alpha so v1 = convolve_scratch(alpha * x_ref, h_room)
+    # preserves h_room as the exact optimal weight vector at every target SNR.
+    x_noise = alpha * x_ref_aligned
+    v1 = alpha * v1_raw
+    d = s_aligned + v1
+    x = x_noise + float(crosstalk_ratio) * s_aligned
+
+    return {
+        "d": d,
+        "x": x,
+        "v1": v1,
+        "s": s_aligned,
+        "h_room": h_arr,
+        "alpha": float(alpha),
+    }
