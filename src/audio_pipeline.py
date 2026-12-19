@@ -4,8 +4,6 @@ Conventions:
     - Audio format: 1D np.ndarray, dtype=np.float64, mono, fs=16000 Hz, normalized to [-1.0, 1.0].
     - ``convolve_scratch`` MUST be implemented using core NumPy operations only
       (no ``np.convolve`` or ``scipy.signal.convolve``).
-    - TODO: Add built-in synthetic fallback sample generators (speech-like formant/chirp,
-      in-band 600 Hz hum, wideband fan noise, non-stationary power surge).
 """
 
 from __future__ import annotations
