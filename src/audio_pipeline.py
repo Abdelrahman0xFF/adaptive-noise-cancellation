@@ -50,7 +50,23 @@ def load_audio(path: str, target_fs: int = 16000) -> tuple[np.ndarray, int]:
 
 def convolve_scratch(x: np.ndarray, h: np.ndarray) -> np.ndarray:
     """Compute causal linear convolution (length len(x)) from scratch using core NumPy."""
-    raise NotImplementedError("convolve_scratch is not implemented yet.")
+    x_arr = np.asarray(x, dtype=np.float64).ravel()
+    h_arr = np.asarray(h, dtype=np.float64).ravel()
+
+    n_samples = x_arr.shape[0]
+    n_taps = h_arr.shape[0]
+    y = np.zeros(n_samples, dtype=np.float64)
+
+    if n_samples == 0 or n_taps == 0:
+        return y
+
+    limit = min(n_taps, n_samples)
+    for k in range(limit):
+        hk = h_arr[k]
+        if hk != 0.0:
+            y[k:] += hk * x_arr[: n_samples - k]
+
+    return y
 
 
 def get_room_ir(preset: str = "medium") -> np.ndarray:
