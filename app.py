@@ -68,7 +68,7 @@ RECORD_STRIDE: int = 64
 MIN_SAMPLES: int = N_FFT
 SURGE_START_FRACTION: float = 0.30
 SURGE_END_FRACTION: float = 0.55
-MAX_DISPLAY_POINTS: int = 250_000
+MAX_DISPLAY_POINTS: int = 4_000
 
 SIMULATED_MODE = "Simulated Benchmark Mode"
 REAL_MODE = "Real Dual-Mic Mode"
@@ -495,21 +495,41 @@ def _robust_limit(sig: np.ndarray) -> float:
     return max(limit, 1e-6)
 
 
+def _downsample_envelope(arr: np.ndarray, fs: int, max_bins: int = MAX_DISPLAY_POINTS) -> tuple[np.ndarray, np.ndarray]:
+    """Preserve every waveform peak while keeping Matplotlib rendering fast."""
+    n = arr.size
+    if n <= max_bins:
+        return np.arange(n, dtype=np.float64) / float(fs), _clean_for_plot(arr)
+    # Min-max envelope per bin preserves exact transient spikes with 2*bins points
+    n_bins = max(1, max_bins // 2)
+    trim = (n // n_bins) * n_bins
+    blocks = _clean_for_plot(arr[:trim]).reshape(n_bins, -1)
+    with np.errstate(all="ignore"):
+        mins = np.nanmin(blocks, axis=1)
+        maxs = np.nanmax(blocks, axis=1)
+    y_env = np.empty(2 * n_bins, dtype=np.float64)
+    y_env[0::2] = mins
+    y_env[1::2] = maxs
+    bin_centers = (np.arange(n_bins, dtype=np.float64) + 0.5) * (trim / n_bins) / float(fs)
+    t_env = np.repeat(bin_centers, 2)
+    return t_env, y_env
+
+
 def _waveform_figure(
     signals: list[tuple[str, np.ndarray]], fs: int
 ) -> plt.Figure:
     n = len(signals)
-    fig, axes = plt.subplots(n, 1, figsize=(11, max(2.0 * n, 4.0)), sharex=True)
+    fig, axes = plt.subplots(n, 1, figsize=(11, max(1.9 * n, 3.8)), sharex=True)
     axes_arr = np.atleast_1d(axes)
     colors = plt.cm.tab10.colors
+    # Use a shared amplitude scale anchored to the primary/clean signals so SNR changes are immediately visible
+    ref_limits = [_robust_limit(sig) for _, sig in signals[:2]]
+    shared_limit = max(1.05, max(ref_limits) if ref_limits else 1.0)
     for i, (ax, (label, sig)) in enumerate(zip(axes_arr, signals)):
         arr = np.asarray(sig, dtype=np.float64).ravel()
-        step = max(1, arr.size // MAX_DISPLAY_POINTS)
-        arr_disp = arr[::step]
-        t = (np.arange(arr_disp.size, dtype=np.float64) * step) / float(fs)
-        ax.plot(t, _clean_for_plot(arr_disp), color=colors[i % len(colors)], linewidth=0.75)
-        limit = _robust_limit(arr)
-        ax.set_ylim(-limit, limit)
+        t_disp, y_disp = _downsample_envelope(arr, fs)
+        ax.plot(t_disp, y_disp, color=colors[i % len(colors)], linewidth=0.7)
+        ax.set_ylim(-shared_limit, shared_limit)
         ax.set_ylabel("Amplitude")
         ax.set_title(label, loc="left", fontsize=10)
         ax.grid(alpha=0.25)
@@ -836,6 +856,23 @@ def _figure_png(fig: plt.Figure, dpi: int) -> bytes:
     return buf.getvalue()
 
 
+@st.cache_data(show_spinner=False)
+def _leakage_png_cached(fs: int) -> bytes:
+    """Cache the static window leakage plot PNG so slider changes never re-render it."""
+    return _figure_png(_leakage_figure(_leakage_cached(fs)), dpi=120)
+
+
+@st.cache_data(show_spinner=False)
+def _classical_plots_png_cached(
+    sos: np.ndarray, lowcut: float, highcut: float, fs: int
+) -> tuple[bytes, bytes]:
+    """Cache Classical Filter Lab plots keyed by SOS + cutoffs so adaptive sliders skip re-rendering."""
+    analysis = _analyze_filter_cached(sos, fs)
+    resp_png = _figure_png(_classical_response_figure(analysis, lowcut, highcut, fs), dpi=120)
+    pz_png = _figure_png(_pole_zero_figure(analysis), dpi=120)
+    return resp_png, pz_png
+
+
 # ---------------------------------------------------------------------------
 # Safe audio export helpers (never mutate the original DSP arrays)
 # ---------------------------------------------------------------------------
@@ -887,11 +924,10 @@ def _render_audio_tab(
 
     st.subheader("Synchronized waveforms")
     fig = _waveform_figure([(label, sig) for label, _, sig in signals], fs)
-    st.pyplot(fig)
-    plt.close(fig)
+    st.image(_figure_png(fig, dpi=120), width="stretch")
     st.caption(
-        "All panels share the same time axis. Each amplitude axis is individually "
-        "scaled and robustly clipped for display; non-finite samples appear as gaps."
+        "All panels share the same time and amplitude scale so SNR changes are immediately visible; "
+        "non-finite samples appear as gaps."
     )
 
 
@@ -917,8 +953,7 @@ def _render_stft_tab(
         ("NLMS output", nlms_e, False),
     ]
     fig = _spectrogram_figure(signals, fs)
-    st.pyplot(fig)
-    plt.close(fig)
+    st.image(_figure_png(fig, dpi=120), width="stretch")
 
     with st.expander("Window leakage comparison (Rectangular vs Hann vs Blackman)"):
         demo = _leakage_cached(fs)
@@ -926,9 +961,7 @@ def _render_stft_tab(
             f"Non-integer-cycle tone at {demo['f0']:.1f} Hz, N={demo['N']}, zero-padded "
             f"to a {len(demo['freqs_hz'])}-bin rFFT. Spectra are normalized to each peak."
         )
-        fig_leak = _leakage_figure(demo)
-        st.pyplot(fig_leak)
-        plt.close(fig_leak)
+        st.image(_leakage_png_cached(fs), width="stretch")
         sidelobes = pd.DataFrame(
             [
                 {
@@ -973,15 +1006,12 @@ def _render_classical_tab(
         + (f"; passband group delay estimate = {delay_samples} samples for metric alignment." if not zero_phase else ".")
     )
 
+    resp_png, pz_png = _classical_plots_png_cached(sos, lowcut, highcut, fs)
     left, right = st.columns((1.35, 1.0))
     with left:
-        fig_resp = _classical_response_figure(analysis, lowcut, highcut, fs)
-        st.pyplot(fig_resp)
-        plt.close(fig_resp)
+        st.image(resp_png, width="stretch")
     with right:
-        fig_pz = _pole_zero_figure(analysis)
-        st.pyplot(fig_pz)
-        plt.close(fig_pz)
+        st.image(pz_png, width="stretch")
 
 
 def _render_simulated_adaptive_tab(
@@ -1010,8 +1040,7 @@ def _render_simulated_adaptive_tab(
         st.warning(f"Standard LMS diverged{detail}; its SNR rows are marked NaN and unstable curves are omitted.")
 
     fig = _sim_adaptive_figure(v1, h_room, lms, nlms, fs)
-    st.pyplot(fig)
-    plt.close(fig)
+    st.image(_figure_png(fig, dpi=120), width="stretch")
 
     st.subheader("Method metrics")
     st.dataframe(metrics, hide_index=True)
@@ -1121,8 +1150,7 @@ def _render_real_adaptive_tab(
         )
 
     fig = _real_adaptive_figure(lms, nlms, blind_nr, fs, title=export_title + " (diagnostics)")
-    st.pyplot(fig)
-    plt.close(fig)
+    st.image(_figure_png(fig, dpi=120), width="stretch")
     st.caption(
         "Weight norm trajectories are diagnostics only and are not MSD. Without the true "
         "room IR, the right panel can only show adaptive taps, not misalignment."
@@ -1587,10 +1615,16 @@ def main() -> None:
     )
 
     export_title = (
-        f"{mode} | {duration_s:.2f} s | SNR {float(target_snr_db):.0f} dB | "
-        f"IR {room_preset} | order {eff_order} | M={int(m_taps)}"
+        f"{mode} | {scenario_name} | {duration_s:.2f}s | SNR {float(target_snr_db):.0f} dB | "
+        f"XT {crosstalk_pct}% | IR {room_preset} | surge {surge_gain:.1f}x | "
+        f"ord {eff_order} ({lowcut:.0f}-{highcut:.0f}Hz, {'ZP' if zero_phase else 'C'}) | "
+        f"M={int(m_taps)} | mu={lms_mu:.4g} | nlms={float(nlms_mu_norm):.2f} | g={float(nlms_leakage):.4f}"
         if simulated
-        else f"Real Dual-Mic | {duration_s:.2f} s | order {eff_order} | M={int(m_taps)}"
+        else (
+            f"Real Dual-Mic | {duration_s:.2f}s | ord {eff_order} ({lowcut:.0f}-{highcut:.0f}Hz) | "
+            f"M={int(m_taps)} | mu={lms_mu:.4g} | nlms={float(nlms_mu_norm):.2f} | "
+            f"g={float(nlms_leakage):.4f} | win {sil_start_i}-{sil_end_i}"
+        )
     )
 
     with tab_audio:
