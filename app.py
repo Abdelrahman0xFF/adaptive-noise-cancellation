@@ -18,8 +18,6 @@ from __future__ import annotations
 
 import hashlib
 import io
-import os
-import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -55,6 +53,7 @@ from src.nlms_and_benchmark import (
     compute_snr,
     evaluate_single_run,
     nlms_anc,
+    run_benchmark_suite,
 )
 
 # ---------------------------------------------------------------------------
@@ -74,24 +73,31 @@ MAX_DISPLAY_POINTS: int = 250_000
 SIMULATED_MODE = "Simulated Benchmark Mode"
 REAL_MODE = "Real Dual-Mic Mode"
 
-NOISE_HUM = "In-Band Hum"
-NOISE_FAN = "Wideband Fan"
+NOISE_HUM = "In-Band Hum (600 Hz)"
+NOISE_FAN = "Wideband Fan (ESC-50)"
+NOISE_ENGINE = "Engine Noise (ESC-50)"
+NOISE_WASHER = "Washing Machine (ESC-50)"
 NOISE_SURGE = "Non-Stationary Power Surge"
-NOISE_OPTIONS = [NOISE_HUM, NOISE_FAN, NOISE_SURGE]
+NOISE_OPTIONS = [NOISE_HUM, NOISE_FAN, NOISE_ENGINE, NOISE_WASHER, NOISE_SURGE]
 
-NOISE_FILES = {
-    NOISE_HUM: "noise_engine.wav",
+NOISE_FILES: dict[str, str | None] = {
+    NOISE_HUM: None,  # Pure 600 Hz in-band hum to demonstrate classical IIR failure
     NOISE_FAN: "noise_vacuum_fan.wav",
+    NOISE_ENGINE: "noise_engine.wav",
+    NOISE_WASHER: "noise_washing_mach.wav",
     NOISE_SURGE: "noise_vacuum_fan.wav",
 }
 NOISE_FALLBACK_KIND = {
     NOISE_HUM: "hum",
     NOISE_FAN: "fan",
+    NOISE_ENGINE: "fan",
+    NOISE_WASHER: "fan",
     NOISE_SURGE: "fan",
 }
 
 APP_DIR = Path(__file__).resolve().parent
 DATA_DIR = APP_DIR / "data"
+FIGURES_DIR = APP_DIR / "figures"
 SPEECH_FILE = "speech_clean.wav"
 
 
@@ -108,14 +114,8 @@ def _load_bundled_audio(path_str: str) -> tuple[np.ndarray, int]:
 
 @st.cache_data(show_spinner=False)
 def _load_uploaded_audio(file_bytes: bytes) -> tuple[np.ndarray, int]:
-    """Decode uploaded WAV bytes through Module 1 via a short-lived temp file."""
-    fd, tmp_name = tempfile.mkstemp(suffix=".wav")
-    os.close(fd)
-    try:
-        Path(tmp_name).write_bytes(file_bytes)
-        return load_audio(tmp_name, target_fs=FS)
-    finally:
-        Path(tmp_name).unlink(missing_ok=True)
+    """Decode uploaded WAV bytes directly in memory through Module 1."""
+    return load_audio(io.BytesIO(file_bytes), target_fs=FS)
 
 
 @st.cache_data(show_spinner=False)
@@ -204,16 +204,22 @@ def _load_simulated_sources(
         noise, fs_noise = _load_uploaded_audio(noise_upload.getvalue())
         noise_label = f"Uploaded: {noise_upload.name}"
     else:
-        noise_path = DATA_DIR / NOISE_FILES[scenario_name]
-        try:
-            if not noise_path.is_file():
-                raise FileNotFoundError(str(noise_path))
-            noise, fs_noise = _load_bundled_audio(str(noise_path))
-            noise_label = f"Bundled: {NOISE_FILES[scenario_name]}"
-        except Exception:
+        bundled_name = NOISE_FILES[scenario_name]
+        if bundled_name is None:
             noise = _fallback_audio(NOISE_FALLBACK_KIND[scenario_name])
             fs_noise = FS
-            noise_label = f"Synthetic {NOISE_FALLBACK_KIND[scenario_name]} fallback"
+            noise_label = "Synthetic 600 Hz in-band hum (+ harmonics)"
+        else:
+            noise_path = DATA_DIR / bundled_name
+            try:
+                if not noise_path.is_file():
+                    raise FileNotFoundError(str(noise_path))
+                noise, fs_noise = _load_bundled_audio(str(noise_path))
+                noise_label = f"Bundled: {bundled_name}"
+            except Exception:
+                noise = _fallback_audio(NOISE_FALLBACK_KIND[scenario_name])
+                fs_noise = FS
+                noise_label = f"Synthetic {NOISE_FALLBACK_KIND[scenario_name]} fallback"
     noise_arr = _validate_loaded(noise, fs_noise, "Noise reference")
     return clean_arr, clean_label, noise_arr, noise_label
 
@@ -280,8 +286,13 @@ def _design_filter_cached(
     """Return effective order, SOS, stopband edges, and a design note."""
     if auto_order:
         nyquist = fs / 2.0
-        ws_low = max(1.0, 0.5 * lowcut)
-        ws_high = min(0.98 * nyquist, 1.5 * highcut)
+        # Use PLAN.md reference stopband (100, 5000 Hz) for standard voice cutoffs (300, 3400 Hz)
+        if abs(lowcut - 300.0) < 1e-6 and abs(highcut - 3400.0) < 1e-6 and nyquist > 5000.0:
+            ws_low = 100.0
+            ws_high = 5000.0
+        else:
+            ws_low = max(1.0, lowcut / 3.0)
+            ws_high = min(0.98 * nyquist, max(highcut + 100.0, 1.45 * highcut))
         order, sos = compute_auto_order(
             fs=fs,
             wp=(float(lowcut), float(highcut)),
@@ -324,7 +335,7 @@ def _run_lms_cached(
 
 @st.cache_data(show_spinner=False)
 def _run_nlms_cached(
-    d: np.ndarray, x: np.ndarray, M: int, mu_norm: float
+    d: np.ndarray, x: np.ndarray, M: int, mu_norm: float, leakage: float = 0.0
 ) -> dict[str, Any]:
     return nlms_anc(
         d,
@@ -332,7 +343,7 @@ def _run_nlms_cached(
         M=int(M),
         mu_norm=float(mu_norm),
         eps=1e-6,
-        leakage=0.0,
+        leakage=float(leakage),
         record_stride=RECORD_STRIDE,
     )
 
@@ -493,8 +504,10 @@ def _waveform_figure(
     colors = plt.cm.tab10.colors
     for i, (ax, (label, sig)) in enumerate(zip(axes_arr, signals)):
         arr = np.asarray(sig, dtype=np.float64).ravel()
-        t = np.arange(arr.size, dtype=np.float64) / float(fs)
-        ax.plot(t, _clean_for_plot(arr), color=colors[i % len(colors)], linewidth=0.75)
+        step = max(1, arr.size // MAX_DISPLAY_POINTS)
+        arr_disp = arr[::step]
+        t = (np.arange(arr_disp.size, dtype=np.float64) * step) / float(fs)
+        ax.plot(t, _clean_for_plot(arr_disp), color=colors[i % len(colors)], linewidth=0.75)
         limit = _robust_limit(arr)
         ax.set_ylim(-limit, limit)
         ax.set_ylabel("Amplitude")
@@ -506,20 +519,27 @@ def _waveform_figure(
 
 
 def _spectrogram_figure(
-    signals: list[tuple[str, np.ndarray]], fs: int
+    signals: list[tuple[str, np.ndarray, bool]], fs: int
 ) -> plt.Figure:
     fig, axes = plt.subplots(2, 2, figsize=(13, 8), sharex=False)
     axes_flat = axes.ravel()
 
     spectra: list[tuple[np.ndarray, np.ndarray, np.ndarray] | None] = []
+    unavailable_reasons: list[str] = []
     vmax = -np.inf
-    for _, sig in signals:
+    for _, sig, is_diverged in signals:
         arr = np.asarray(sig, dtype=np.float64).ravel()
+        if is_diverged:
+            spectra.append(None)
+            unavailable_reasons.append("Spectrogram omitted\n(filter diverged)")
+            continue
         if arr.size < N_FFT or not np.all(np.isfinite(arr)):
             spectra.append(None)
+            unavailable_reasons.append("Spectrogram unavailable\n(non-finite or short output)")
             continue
         freqs, times, mag_db = _stft_cached(arr, fs)
         spectra.append((freqs, times, mag_db))
+        unavailable_reasons.append("")
         vmax = max(vmax, float(np.max(mag_db)))
 
     if not np.isfinite(vmax):
@@ -527,12 +547,12 @@ def _spectrogram_figure(
     vmin = vmax - 80.0
 
     image = None
-    for ax, (label, _), spec in zip(axes_flat, signals, spectra):
+    for ax, (label, _, _), spec, reason in zip(axes_flat, signals, spectra, unavailable_reasons):
         if spec is None:
             ax.text(
                 0.5,
                 0.5,
-                "Spectrogram unavailable\n(non-finite or short output)",
+                reason,
                 ha="center",
                 va="center",
                 transform=ax.transAxes,
@@ -882,17 +902,19 @@ def _render_stft_tab(
     lms_e: np.ndarray,
     nlms_e: np.ndarray,
     fs: int,
+    *,
+    lms_diverged: bool = False,
 ) -> None:
     st.subheader("STFT spectrograms")
     st.caption(
         f"Periodic Hann window, n_fft={N_FFT}, hop={HOP} ({100 * (1 - HOP / N_FFT):.0f}% overlap). "
-        "All panels share one dB color scale."
+        "All valid panels share one dB color scale."
     )
     signals = [
-        (primary_label, d),
-        ("Classical SOS output", classical_e),
-        ("Standard LMS output", lms_e),
-        ("NLMS output", nlms_e),
+        (primary_label, d, False),
+        ("Classical SOS output", classical_e, False),
+        ("Standard LMS output", lms_e, bool(lms_diverged)),
+        ("NLMS output", nlms_e, False),
     ]
     fig = _spectrogram_figure(signals, fs)
     st.pyplot(fig)
@@ -963,12 +985,17 @@ def _render_classical_tab(
 
 
 def _render_simulated_adaptive_tab(
+    s: np.ndarray,
+    x: np.ndarray,
     v1: np.ndarray,
     h_room: np.ndarray,
     lms: dict[str, Any],
     nlms: dict[str, Any],
     metrics: pd.DataFrame,
     fs: int,
+    m_taps: int,
+    nlms_mu_norm: float,
+    scenario_name: str,
     export_title: str,
 ) -> None:
     st.subheader("LMS vs NLMS lab (Simulated Benchmark Mode)")
@@ -994,17 +1021,61 @@ def _render_simulated_adaptive_tab(
         "filtering is delay-compensated only for metric evaluation."
     )
 
-    export_bytes = _figure_png(
-        _sim_adaptive_figure(v1, h_room, lms, nlms, fs, title=export_title),
-        dpi=300,
-    )
-    st.download_button(
-        "Export adaptive comparison figure (300 DPI PNG)",
-        data=export_bytes,
-        file_name="adaptive_lms_nlms_comparison_300dpi.png",
-        mime="image/png",
-        key="adaptive_export_sim",
-    )
+    # Lazy 300 DPI export (rendered only on demand, not on every slider rerun)
+    col_exp1, col_exp2 = st.columns(2)
+    export_key = "adaptive_export_sim_bytes"
+    export_sig_key = "adaptive_export_sim_sig"
+    if st.session_state.get(export_sig_key) != export_title:
+        st.session_state.pop(export_key, None)
+
+    with col_exp1:
+        if st.button(
+            "Generate & save 300 DPI PNG to figures/",
+            key="btn_export_sim_300dpi",
+        ):
+            export_bytes = _figure_png(
+                _sim_adaptive_figure(v1, h_room, lms, nlms, fs, title=export_title),
+                dpi=300,
+            )
+            FIGURES_DIR.mkdir(parents=True, exist_ok=True)
+            out_path = FIGURES_DIR / "adaptive_lms_nlms_comparison_300dpi.png"
+            out_path.write_bytes(export_bytes)
+            st.session_state[export_key] = export_bytes
+            st.session_state[export_sig_key] = export_title
+            st.success(f"Saved 300 DPI figure to `{out_path.relative_to(APP_DIR)}`.")
+
+    with col_exp2:
+        if export_key in st.session_state:
+            st.download_button(
+                "Download 300 DPI PNG",
+                data=st.session_state[export_key],
+                file_name="adaptive_lms_nlms_comparison_300dpi.png",
+                mime="image/png",
+                key="adaptive_export_sim",
+            )
+
+    with st.expander("Batch multi-SNR benchmark suite (-5, 0, 5, 10 dB)"):
+        st.caption(
+            "Runs Classical SOS, Standard LMS, and NLMS across [-5, 0, 5, 10] dB "
+            "using Module 4's run_benchmark_suite."
+        )
+        if st.button("Run batch benchmark suite", key="btn_run_batch_suite"):
+            with st.spinner("Running Classical SOS, LMS, and NLMS across [-5, 0, 5, 10] dB..."):
+                bench_df = run_benchmark_suite(
+                    [
+                        {
+                            "name": scenario_name,
+                            "s": s,
+                            "x": x,
+                            "v1": v1,
+                            "fs": fs,
+                            "M": m_taps,
+                            "mu_norm": nlms_mu_norm,
+                        }
+                    ],
+                    snr_levels=[-5.0, 0.0, 5.0, 10.0],
+                )
+            st.dataframe(bench_df, hide_index=True)
 
 
 def _render_real_adaptive_tab(
@@ -1016,6 +1087,7 @@ def _render_real_adaptive_tab(
     fs: int,
     silence_start: int,
     silence_end: int,
+    silence_valid: bool,
     export_title: str,
 ) -> None:
     st.subheader("LMS vs NLMS lab (Real Dual-Mic Mode)")
@@ -1030,18 +1102,23 @@ def _render_real_adaptive_tab(
         detail = f" at sample {idx} ({idx / fs:.4f} s)" if idx is not None else ""
         st.warning(f"Standard LMS diverged{detail}; its blind NR is marked NaN.")
 
-    silence_power = float(np.mean(d[silence_start:silence_end] ** 2))
-    if silence_power <= 1e-18:
-        st.warning(
-            "The selected window has essentially zero primary-signal energy, so blind NR "
-            "may not be meaningful. Choose a speech-absent window containing room noise."
+    if not silence_valid:
+        st.error(
+            "Selected silence window is invalid (start must be strictly less than end). "
+            "Inspect Tab 1 waveforms and adjust the silence window in the sidebar."
         )
-
-    st.caption(
-        f"Blind NR window: {silence_start / fs:.3f}-{silence_end / fs:.3f} s "
-        f"({silence_end - silence_start} samples). Blind NR = 10*log10(mean(d^2)/mean(e^2)) "
-        "on that window, with causal classical delay compensation."
-    )
+    else:
+        silence_power = float(np.mean(d[silence_start:silence_end] ** 2))
+        if silence_power <= 1e-18:
+            st.warning(
+                "The selected window has essentially zero primary-signal energy, so blind NR "
+                "may not be meaningful. Choose a speech-absent window containing room noise."
+            )
+        st.caption(
+            f"Blind NR window: {silence_start / fs:.3f}-{silence_end / fs:.3f} s "
+            f"({silence_end - silence_start} samples). Blind NR = 10*log10(mean(d^2)/mean(e^2)) "
+            "on that window, with causal classical delay compensation."
+        )
 
     fig = _real_adaptive_figure(lms, nlms, blind_nr, fs, title=export_title + " (diagnostics)")
     st.pyplot(fig)
@@ -1055,17 +1132,37 @@ def _render_real_adaptive_tab(
     st.dataframe(metrics, hide_index=True)
     st.caption("RTF = runtime / common signal duration. Positive blind NR means the selected silence window was attenuated.")
 
-    export_bytes = _figure_png(
-        _real_adaptive_figure(lms, nlms, blind_nr, fs, title=export_title + " (diagnostics)"),
-        dpi=300,
-    )
-    st.download_button(
-        "Export real dual-mic diagnostics figure (300 DPI PNG)",
-        data=export_bytes,
-        file_name="real_dual_mic_diagnostics_300dpi.png",
-        mime="image/png",
-        key="adaptive_export_real",
-    )
+    col_exp1, col_exp2 = st.columns(2)
+    export_key = "adaptive_export_real_bytes"
+    export_sig_key = "adaptive_export_real_sig"
+    if st.session_state.get(export_sig_key) != export_title:
+        st.session_state.pop(export_key, None)
+
+    with col_exp1:
+        if st.button(
+            "Generate & save 300 DPI PNG to figures/",
+            key="btn_export_real_300dpi",
+        ):
+            export_bytes = _figure_png(
+                _real_adaptive_figure(lms, nlms, blind_nr, fs, title=export_title + " (diagnostics)"),
+                dpi=300,
+            )
+            FIGURES_DIR.mkdir(parents=True, exist_ok=True)
+            out_path = FIGURES_DIR / "real_dual_mic_diagnostics_300dpi.png"
+            out_path.write_bytes(export_bytes)
+            st.session_state[export_key] = export_bytes
+            st.session_state[export_sig_key] = export_title
+            st.success(f"Saved 300 DPI figure to `{out_path.relative_to(APP_DIR)}`.")
+
+    with col_exp2:
+        if export_key in st.session_state:
+            st.download_button(
+                "Download 300 DPI PNG",
+                data=st.session_state[export_key],
+                file_name="real_dual_mic_diagnostics_300dpi.png",
+                mime="image/png",
+                key="adaptive_export_real",
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -1174,6 +1271,7 @@ def main() -> None:
             surge_meta = built
             sil_start_i = 0
             sil_end_i = d.size
+            silence_valid = True
         else:
             st.subheader("Real Dual-Microphone Uploads")
             primary_upload = st.file_uploader(
@@ -1241,9 +1339,12 @@ def main() -> None:
                 )
             sil_start_i = int(round(float(sil_start) * FS))
             sil_end_i = int(round(float(sil_end) * FS))
-            if not (0 <= sil_start_i < sil_end_i <= n_common):
-                st.error("Blind NR silence window must satisfy 0 <= start < end <= duration.")
-                return
+            silence_valid = 0 <= sil_start_i < sil_end_i <= n_common
+            if not silence_valid:
+                st.warning(
+                    "Blind NR silence window requires 0 <= start < end <= duration. "
+                    "Waveforms remain available so you can pick a valid segment."
+                )
 
         # Common sidebar controls for both modes.
         st.subheader("Classical Butterworth SOS Filter")
@@ -1290,16 +1391,27 @@ def main() -> None:
                 f"eigenvalue bound = {mu_max_eig:.4e}; recommended = {recommended_mu:.4e}."
             )
 
-        lms_mu = st.number_input(
-            "LMS Step Size (mu)",
-            min_value=1e-5,
-            max_value=1.0,
-            value=0.01,
-            step=0.0001,
-            format="%.6f",
-            key="lms_mu",
+        use_recommended_mu = st.checkbox(
+            "Auto-set LMS mu (0.1 × trace bound)",
+            value=True,
+            key="use_recommended_mu",
         )
-        lms_mu = float(lms_mu)
+        if use_recommended_mu and p_x > 0.0:
+            lms_mu = float(recommended_mu)
+            st.caption(f"Active LMS mu = `{lms_mu:.6e}`")
+        else:
+            default_manual_mu = float(min(max(recommended_mu, 1e-6), 1.0)) if p_x > 0.0 else 0.01
+            lms_mu = float(
+                st.number_input(
+                    "LMS Step Size (mu)",
+                    min_value=1e-7,
+                    max_value=5.0,
+                    value=default_manual_mu,
+                    step=1e-4,
+                    format="%.6f",
+                    key="lms_mu",
+                )
+            )
 
         if p_x <= 0.0:
             st.info("LMS safety indicator: inactive (silent reference).")
@@ -1319,7 +1431,10 @@ def main() -> None:
             )
 
         nlms_mu_norm = st.slider(
-            "NLMS Step Size (mu_norm)", min_value=0.05, max_value=1.8, value=0.5, step=0.05, key="nlms_mu"
+            "NLMS Step Size (mu_norm)", min_value=0.05, max_value=1.8, value=0.15, step=0.05, key="nlms_mu"
+        )
+        nlms_leakage = st.slider(
+            "NLMS Leakage (gamma)", min_value=0.0, max_value=0.01, value=0.0, step=0.0005, format="%.4f", key="nlms_leakage"
         )
 
     # ------------------------------------------------------------------
@@ -1340,7 +1455,7 @@ def main() -> None:
         classical_res["delay_samples"] = delay_samples
 
         lms_res = _run_lms_cached(d, x, int(m_taps), lms_mu)
-        nlms_res = _run_nlms_cached(d, x, int(m_taps), float(nlms_mu_norm))
+        nlms_res = _run_nlms_cached(d, x, int(m_taps), float(nlms_mu_norm), float(nlms_leakage))
     except Exception as exc:
         st.error(f"A DSP run failed: {exc}")
         return
@@ -1362,7 +1477,10 @@ def main() -> None:
             return
     else:
         try:
-            metrics, blind_nr = _real_metrics(d, methods, FS, sil_start_i, sil_end_i)
+            if silence_valid:
+                metrics, blind_nr = _real_metrics(d, methods, FS, sil_start_i, sil_end_i)
+            else:
+                metrics, blind_nr = _real_metrics(d, methods, FS, 0, 0)
         except Exception as exc:
             st.error(f"Could not compute real-mode diagnostics: {exc}")
             return
@@ -1381,7 +1499,8 @@ def main() -> None:
         classical_desc += f"; metric delay compensation {delay_samples} samples ({delay_exact:.2f})"
     adaptive_desc = (
         f"M={int(m_taps)}; LMS mu={lms_mu:.6g} (trace bound {mu_max_trace:.4e}, "
-        f"eigen bound {mu_max_eig:.4e}); NLMS mu_norm={float(nlms_mu_norm):.3f}, eps=1e-6, leakage=0"
+        f"eigen bound {mu_max_eig:.4e}); NLMS mu_norm={float(nlms_mu_norm):.3f}, "
+        f"eps=1e-6, leakage={float(nlms_leakage):.4f}"
     )
 
     param_rows: list[dict[str, str]] = [
@@ -1500,6 +1619,7 @@ def main() -> None:
             lms_res["e"],
             nlms_res["e"],
             FS,
+            lms_diverged=bool(lms_res.get("diverged", False)),
         )
 
     with tab_classical:
@@ -1518,12 +1638,17 @@ def main() -> None:
     with tab_adaptive:
         if simulated:
             _render_simulated_adaptive_tab(
+                s,
+                x,
                 v1,
                 h_room,
                 lms_res,
                 nlms_res,
                 metrics,
                 FS,
+                int(m_taps),
+                float(nlms_mu_norm),
+                scenario_name,
                 export_title,
             )
         else:
@@ -1536,6 +1661,7 @@ def main() -> None:
                 FS,
                 sil_start_i,
                 sil_end_i,
+                silence_valid,
                 export_title,
             )
 
